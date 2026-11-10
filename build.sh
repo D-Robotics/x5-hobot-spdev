@@ -91,6 +91,11 @@ if [ "${BIT}" != "32bit" ] && [ "${BIT}" != "64bit" ]; then
 fi
 
 function cmake_build() {
+	# Sync vp_sensors from multimedia-samples (single source of truth)
+	rm -rf "${ALL_PROJECT_DIR}/src/vp_sensors"
+	cp -rf "${ALL_PROJECT_DIR}/../hobot-multimedia-samples/debian/app/multimedia_samples/vp_sensors" \
+	       "${ALL_PROJECT_DIR}/src/vp_sensors"
+
 	mkdir -p "${BUILD_DIR}"
 	mkdir -p "${OUTPUT_DIR}"
 	cd "${BUILD_DIR}"

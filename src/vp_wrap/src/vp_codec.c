@@ -945,10 +945,34 @@ int32_t vp_codec_get_output(media_codec_context_t *context, ImageFrame *frame, i
 			if (info->video_frame_info.decode_result == 0 || buffer->vframe_buf.size == 0) {
 				return 0;
 			}
+
+			hb_s32 pic_width = buffer->vframe_buf.width;
+			hb_s32 pic_height = buffer->vframe_buf.height;
+
+			/*
+			 * For MJPEG/JPEG decode, vframe_buf carries the MCU-aligned
+			 * frame buffer size (e.g. height 360 is aligned to 368).
+			 * The aligned padding rows are not part of the picture.
+			 * Exporting them makes consumers that interpret the data as a
+			 * compact width*height NV12 buffer read the UV plane at the
+			 * wrong offset, which shows up as a green band on the top edge.
+			 * Report the real display size from the decoder output info
+			 * instead, as long as the plane is compact (stride == width).
+			 */
+			if ((context->codec_id == MEDIA_CODEC_ID_MJPEG ||
+				context->codec_id == MEDIA_CODEC_ID_JPEG) &&
+				info->jpeg_frame_info.display_width > 0 &&
+				info->jpeg_frame_info.display_height > 0 &&
+				buffer->vframe_buf.stride == info->jpeg_frame_info.display_width)
+			{
+				pic_width = info->jpeg_frame_info.display_width;
+				pic_height = info->jpeg_frame_info.display_height;
+			}
+
 			frame->data[0] = (uint8_t *)(buffer->vframe_buf.vir_ptr[0]);
 			frame->data[1] = (uint8_t *)(buffer->vframe_buf.vir_ptr[1]);
-			frame->data_size[0] = buffer->vframe_buf.width * buffer->vframe_buf.height;
-			frame->data_size[1] = buffer->vframe_buf.width * buffer->vframe_buf.height / 2;
+			frame->data_size[0] = pic_width * pic_height;
+			frame->data_size[1] = pic_width * pic_height / 2;
 			frame->plane_count = 2;
 
 			// TODO： 这样设置pts可能会存在问题，但是为了与算法结果进行同步，先这么处理

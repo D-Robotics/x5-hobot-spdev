@@ -39,6 +39,7 @@
 #include "vpp_display.h"
 #include "vpp_camera.h"
 #include "vpp_codec.h"
+#include "sp_vio.h"
 
 using namespace spdev;
 using namespace std;
@@ -240,6 +241,10 @@ extern "C"
 	{
 		if (self->pobj)
 		{
+			/* Batch cameras opened via open_cameras() must stop their streams even
+			 * when the caller forgot close_cameras(); Close() is idempotent. */
+			if (self->object == VPP_CAMERA_BATCH)
+				((VPPCamera *)self->pobj)->Close();
 			delete (VPPCamera *)self->pobj;
 			self->pobj = nullptr;
 		}
@@ -416,6 +421,14 @@ extern "C"
 
 		if (!PyArg_ParseTupleAndKeywords(args, kw, "|iii", kwlist, &module, &width, &height))
 			Py_RETURN_NONE;
+
+		/* Batch cameras default to their own channel; the caller may omit width/height */
+		if (self->object == VPP_CAMERA_BATCH) {
+			if (width <= 0)
+				width = cam->GetModuleWidth();
+			if (height <= 0)
+				height = cam->GetModuleHeight();
+		}
 
 		if (!cam->GetImageFrame(self->pframe, module, width, height, 2000))
 		{
@@ -1163,8 +1176,109 @@ extern "C"
 		0,                                                /* tp_free */
 	};
 
+	/* ===== Batched multi-camera open =====
+	 * Bridge to the C-level sp_open_cameras: each dict in `descs' carries
+	 * optional video_index/width/height. */
+	static PyObject *Module_open_cameras(PyObject *m, PyObject *args, PyObject *kw)
+	{
+		PyObject *descs_obj = NULL;
+		static char *kwlist[] = {(char *)"descs", NULL};
+		if (!PyArg_ParseTupleAndKeywords(args, kw, "O", kwlist, &descs_obj))
+			return Py_BuildValue("i", -1);
+		if (!PyList_Check(descs_obj))
+			return Py_BuildValue("i", -1);
+		int n = (int)PyList_Size(descs_obj);
+		if (n <= 0 || n > 12) /* batch camera count upper bound */
+			return Py_BuildValue("i", -1);
+
+		std::vector<sp_cam_desc_t> d(n);
+		std::vector<int32_t> w(n), h(n);
+		std::vector<void *> objs(n, nullptr);
+		memset(d.data(), 0, sizeof(sp_cam_desc_t) * n);
+
+		for (int i = 0; i < n; i++) {
+			PyObject *item = PyList_GetItem(descs_obj, i);
+			if (!PyDict_Check(item))
+				return Py_BuildValue("i", -1);
+			sp_cam_desc_t *dc = &d[i];
+			dc->struct_size = sizeof(sp_cam_desc_t);
+			dc->video_index = -1;
+			PyObject *v;
+			if ((v = PyDict_GetItemString(item, "video_index")) && PyLong_Check(v))
+				dc->video_index = (int32_t)PyLong_AsLong(v);
+			if ((v = PyDict_GetItemString(item, "chn_num")) && PyLong_Check(v))
+				dc->chn_num = (int32_t)PyLong_AsLong(v);
+			w[i] = 0; h[i] = 0;
+			if ((v = PyDict_GetItemString(item, "width")) && PyLong_Check(v))
+				w[i] = (int32_t)PyLong_AsLong(v);
+			if ((v = PyDict_GetItemString(item, "height")) && PyLong_Check(v))
+				h[i] = (int32_t)PyLong_AsLong(v);
+			if (w[i] > 0 && h[i] > 0) {
+				dc->width = &w[i];
+				dc->height = &h[i];
+			}
+		}
+
+		int r = sp_open_cameras(objs.data(), n, d.data());
+		if (r <= 0) {
+			sp_close_cameras(objs.data(), n);
+			return Py_BuildValue("i", r < 0 ? -1 : 0);
+		}
+		/* Keep the cameras open and hand the handles to Python as Camera objects,
+		 * so callers can fetch frames and then close them all at once. */
+		PyObject *ret = PyList_New(r);
+		if (ret == NULL) {
+			sp_close_cameras(objs.data(), n);
+			return Py_BuildValue("i", -1);
+		}
+		for (int i = 0; i < r; i++) {
+			PyObject *o = libsppydev_CameraType.tp_new(&libsppydev_CameraType, NULL, NULL);
+			if (o == NULL) {
+				sp_close_cameras(objs.data(), n);
+				Py_DECREF(ret);
+				return Py_BuildValue("i", -1);
+			}
+			libsppydev_Object *cam_obj = (libsppydev_Object *)o;
+			cam_obj->pobj = objs[i];
+			cam_obj->pframe = new ImageFrame();
+			cam_obj->object = VPP_CAMERA_BATCH;
+			PyList_SetItem(ret, i, o);
+		}
+		return ret;
+	}
+
+	/* Close a batch of cameras returned by open_cameras: releases all native
+	 * handles in one call (idempotent, safe to call twice). */
+	static PyObject *Module_close_cameras(PyObject *m, PyObject *args, PyObject *kw)
+	{
+		PyObject *cams = NULL;
+		static char *kwlist[] = {(char *)"cams", NULL};
+		if (!PyArg_ParseTupleAndKeywords(args, kw, "O", kwlist, &cams) || !PyList_Check(cams))
+			return Py_BuildValue("i", -1);
+		int n = (int)PyList_Size(cams);
+		std::vector<void *> objs(n, nullptr);
+		for (int i = 0; i < n; i++) {
+			PyObject *it = PyList_GetItem(cams, i);
+			if (PyObject_TypeCheck(it, &libsppydev_CameraType))
+				objs[i] = ((libsppydev_Object *)it)->pobj;
+		}
+		int r = sp_close_cameras(objs.data(), n);
+		/* sp_close_cameras deleted the native camera objects; clear the python
+		 * side pointers so dealloc does not delete them a second time. */
+		for (int i = 0; i < n; i++) {
+			PyObject *it = PyList_GetItem(cams, i);
+			if (PyObject_TypeCheck(it, &libsppydev_CameraType))
+				((libsppydev_Object *)it)->pobj = nullptr;
+		}
+		return Py_BuildValue("i", r);
+	}
+
 	static PyMethodDef libsppydev_methods[] = {
 		{"bind", (PyCFunction)Module_bind, METH_VARARGS | METH_KEYWORDS, "Bind two module."},
+		{"open_cameras", (PyCFunction)Module_open_cameras, METH_VARARGS | METH_KEYWORDS,
+		 "Batch open cameras; returns a list of Camera objects."},
+		{"close_cameras", (PyCFunction)Module_close_cameras, METH_VARARGS | METH_KEYWORDS,
+		 "Close all cameras returned by open_cameras in one call."},
 		{"unbind", (PyCFunction)Module_unbind, METH_VARARGS | METH_KEYWORDS, "Unbind two module."},
 		{nullptr, nullptr, 0, nullptr},
 	};

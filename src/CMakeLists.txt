@@ -36,7 +36,7 @@ include_directories(
 set(SRCAMPY_NAME srcampy)
 
 add_library(${SRCAMPY_NAME} SHARED "python/vpp_python.cpp")
-target_link_libraries(${SRCAMPY_NAME} ${HBSPDEV_NAME})
+target_link_libraries(${SRCAMPY_NAME} ${HBSPDEV_NAME} spcdev)
 
 # make libdnnpy.so
 set(DNNPY_NAME dnnpy)

@@ -22,6 +22,7 @@
 #include <iostream>
 #include <fstream>
 #include <string>
+#include <stdio.h>
 #include <time.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -232,6 +233,8 @@ namespace spdev
 		vse_config_t *vse_config = NULL;
 		vp_csi_config_t csi_config = {0};
 		int32_t input_width = 0, input_height = 0;
+		int32_t mipi_host = -1;
+		int32_t selected_cam = -1;
 		board_camera_info_t camera_info[MAX_CAMERAS];
 
 		if(parameters != NULL)
@@ -261,22 +264,49 @@ namespace spdev
 		// EVB 1_B 最大支持4路 CAM 接口，有 mipi host0-3，
 		// 读取 /etc/board_config.json 文件中关于camera接口的配置匹配不同的接口
 		// 每个sensor会支持不同的分辨率，需要根据传入的 parameters 选择 sensor 配置
-		if (video_index >= 0 && video_index < MAX_CAMERAS) {
-			vp_vflow_contex->mipi_csi_rx_index = camera_info[video_index].mipi_host;
+		if (video_index >= 0) {
+			/* Accept both addressing schemes: board camera index first, then mipi_host id */
+			if (video_index < MAX_CAMERAS && camera_info[video_index].enable) {
+				selected_cam = video_index;
+			} else {
+				for (int i = 0; i < MAX_CAMERAS; i++) {
+					if (camera_info[i].enable &&
+					    camera_info[i].mipi_host == video_index) {
+						selected_cam = i;
+						break;
+					}
+				}
+			}
+			if (selected_cam < 0) {
+				SC_LOGE("video_index %d is not connected on this board\n", video_index);
+				return -1;
+			}
+			mipi_host = camera_info[selected_cam].mipi_host;
+			if (!vp_camera_host_is_free(mipi_host)) {
+				SC_LOGE("mipi host %d already opened by another camera instance\n", mipi_host);
+				return -1;
+			}
+			vp_vflow_contex->mipi_csi_rx_index = mipi_host;
 			vp_vflow_contex->sensor_config =
-				vp_get_sensor_config_by_mipi_host(camera_info[video_index].mipi_host, &csi_config,sensor_height,sensor_width,sensor_fps);
+				vp_get_sensor_config_by_mipi_host(mipi_host, &csi_config,sensor_height,sensor_width,sensor_fps);
 		} else if (video_index == -1) {
 			for (int i = 0; i < MAX_CAMERAS; i++) {
 				if (!camera_info[i].enable)
 					continue;
-				vp_vflow_contex->mipi_csi_rx_index = camera_info[i].mipi_host;
+				if (!vp_camera_host_is_free(camera_info[i].mipi_host))
+					continue; /* already in use -> try the next free host automatically */
+				mipi_host = camera_info[i].mipi_host;
+				vp_vflow_contex->mipi_csi_rx_index = mipi_host;
 				vp_vflow_contex->sensor_config =
-					vp_get_sensor_config_by_mipi_host(camera_info[i].mipi_host, &csi_config,sensor_height,sensor_width,sensor_fps);
-				if (vp_vflow_contex->sensor_config != NULL)
+					vp_get_sensor_config_by_mipi_host(mipi_host, &csi_config,sensor_height,sensor_width,sensor_fps);
+				if (vp_vflow_contex->sensor_config != NULL) {
 					break;
+				}
+				mipi_host = -1;
 			}
 		} else {
-			SC_LOGE("The parameter video_idx=%d is not supported. Please set it to one of [-1, 0, 1, 2, 3].");
+			SC_LOGE("The parameter video_idx=%d is not supported. Please set it to one of [-1, 0, 1, 2, 3].",
+				video_index);
 			return -1;
 		}
 
@@ -285,6 +315,24 @@ namespace spdev
 				"please check whether the camera connection or video_idx is correct.\n");
 			return -1;
 		}
+
+		/* Multi-open isolation: bitmap + deep copy, this instance only touches its own clone from now on */
+		if (mipi_host < 0 || vp_camera_host_acquire(mipi_host) != 0) {
+			SC_LOGE("acquire mipi host %d failed (already in use)\n", mipi_host);
+			vp_vflow_contex->sensor_config = NULL;
+			return -1;
+		}
+		m_opened_host = mipi_host;
+		vp_sensor_config_t *inst_config = vp_sensor_config_clone(vp_vflow_contex->sensor_config);
+		if (inst_config == NULL) {
+			SC_LOGE("clone sensor_config failed\n");
+			vp_camera_host_release(m_opened_host);
+			m_opened_host = -1;
+			vp_vflow_contex->sensor_config = NULL;
+			return -1;
+		}
+		vp_vflow_contex->sensor_config = inst_config;
+		m_sensor_config_cloned = 1;
 
 		// 2. Setting Vse channel
 		vse_config = &vp_vflow_contex->vse_config;
@@ -312,7 +360,7 @@ namespace spdev
 			vse_chn = SelectVseChn(&vse_chn_en, input_width, input_height, width[i], height[i]);
 			if (vse_chn < 0) {
 				SC_LOGE("Invalid size:%dx%d\n", width[i], height[i]);
-				return -1;
+				goto fail;
 			}
 			if (crop_x != NULL && crop_y != NULL && crop_width != NULL && crop_height != NULL
 			&& (crop_x[i] > 0 || crop_y[i] > 0 || crop_width[i] > 0 || crop_height[i] > 0)) {
@@ -355,6 +403,19 @@ namespace spdev
 		m_height = input_height;
 
 		return ret;
+
+	fail:
+		/* Free this instance's deep copy and bitmap */
+		if (m_sensor_config_cloned) {
+			vp_sensor_config_free(vp_vflow_contex->sensor_config);
+			vp_vflow_contex->sensor_config = NULL;
+			m_sensor_config_cloned = 0;
+		}
+		if (m_opened_host >= 0) {
+			vp_camera_host_release(m_opened_host);
+			m_opened_host = -1;
+		}
+		return -1;
 	}
 
 	int32_t VPPCamera::CamInitVseParam(vp_vflow_contex_t *vp_vflow_contex,
@@ -493,21 +554,36 @@ namespace spdev
 			{
 				mipi_host = get_mipihost_from_v4lsubdev0();
 			}
-			else if(video_index > 0 && video_index < MAX_CAMERAS)
+			else if(video_index >= 0)
 			{
-				if(camera_info[video_index].enable == 0)
-				{
+				int sel = -1;
+				if(video_index < MAX_CAMERAS && camera_info[video_index].enable)
+					sel = video_index;
+				else {
+					for (int i = 0; i < MAX_CAMERAS; i++) {
+						if (camera_info[i].enable &&
+						    camera_info[i].mipi_host == video_index) {
+							sel = i;
+							break;
+						}
+					}
+				}
+				if(sel < 0) {
 					SC_LOGE("video_index error(%d)");
 					return -1;
 				}
-				mipi_host = camera_info[video_index].mipi_host;
+				mipi_host = camera_info[sel].mipi_host;
 			}
 
-			ret = vp_v4l2_init(mipi_host, parameters->raw_width, parameters->raw_height, chn_num, width, height);
+			ret = vp_v4l2_init(mipi_host,
+				parameters != NULL ? parameters->raw_width : 1920,
+				parameters != NULL ? parameters->raw_height : 1080,
+				chn_num, width, height);
 			if (ret != 0){
 				SC_LOGE("vp_v4l2_init failed error(%d)", ret);
 				return -1;
 			}
+			m_opened = true;
 		}
 		else
 		{
@@ -519,32 +595,62 @@ namespace spdev
 				SC_LOGE("CamInitParam failed error(%d)", ret);
 				return -1;
 			}
+			/* from here on Close() can tear down the (possibly partial) pipeline */
+			m_opened = true;
 
 			vp_vflow_contex->vin_info.ochn_buffer_count = 3;
 			vp_vflow_contex->isp_info.ochn_buffer_count = 3;
 			vp_vflow_contex->gdc_info.output_buffer_count = 3;
 
 			ret = vp_vin_init(vp_vflow_contex);
-			ret |= vp_isp_init(vp_vflow_contex);
-			ret |= vp_vse_init(vp_vflow_contex);
-			ret |= vp_vflow_init(vp_vflow_contex);
 			if (ret != 0){
 				SC_LOGE("pipeline init failed error(%d)", ret);
-				return -1;
+				goto open_fail;
+			}
+			ret = vp_isp_init(vp_vflow_contex);
+			if (ret != 0){
+				SC_LOGE("pipeline init failed error(%d)", ret);
+				goto open_fail;
+			}
+			ret = vp_vse_init(vp_vflow_contex);
+			if (ret != 0){
+				SC_LOGE("pipeline init failed error(%d)", ret);
+				goto open_fail;
+			}
+			ret = vp_vflow_init(vp_vflow_contex);
+			if (ret != 0){
+				SC_LOGE("pipeline init failed error(%d)", ret);
+				goto open_fail;
 			}
 
 			ret = vp_vin_start(vp_vflow_contex);
-			ret |= vp_isp_start(vp_vflow_contex);
-			ret |= vp_vse_start(vp_vflow_contex);
-			ret |= vp_vflow_start(vp_vflow_contex);
 			if (ret != 0){
 				SC_LOGE("pipeline start failed error(%d)", ret);
-				return -1;
+				goto open_fail;
+			}
+			ret = vp_isp_start(vp_vflow_contex);
+			if (ret != 0){
+				SC_LOGE("pipeline start failed error(%d)", ret);
+				goto open_fail;
+			}
+			ret = vp_vse_start(vp_vflow_contex);
+			if (ret != 0){
+				SC_LOGE("pipeline start failed error(%d)", ret);
+				goto open_fail;
+			}
+			ret = vp_vflow_start(vp_vflow_contex);
+			if (ret != 0){
+				SC_LOGE("pipeline start failed error(%d)", ret);
+				goto open_fail;
 			}
 
 			vp_print_debug_infos();
 		}
 		return ret;
+
+	open_fail:
+		Close();
+		return -1;
 	}
 
 	int32_t VPPCamera::OpenVSE(const int32_t pipe_id, int32_t chn_num, int32_t proc_mode,
@@ -565,6 +671,7 @@ namespace spdev
 			SC_LOGE("CamInitParam failed error(%d)", ret);
 			return -1;
 		}
+		m_opened = true;
 
 		m_width = src_width;
 		m_height = src_height;
@@ -573,14 +680,14 @@ namespace spdev
 		ret |= vp_vflow_init(vp_vflow_contex);
 		if (ret != 0){
 			SC_LOGE("pipeline init failed error(%d)", ret);
-			return -1;
+			goto open_fail;
 		}
 
 		ret = vp_vse_start(vp_vflow_contex);
 		ret |= vp_vflow_start(vp_vflow_contex);
 		if (ret != 0){
 			SC_LOGE("pipeline start failed error(%d)", ret);
-			return -1;
+			goto open_fail;
 		}
 
 		memset(&m_vse_input_image, 0, sizeof(hbn_vnode_image_t));
@@ -597,11 +704,15 @@ namespace spdev
 									&m_vse_input_image.buffer);
 		if (ret != 0){
 			SC_LOGE("hb_mem_alloc_graph_buf failed error(%d)", ret);
-			return -1;
+			goto open_fail;
 		}
 
 		vp_print_debug_infos();
 		return ret;
+
+	open_fail:
+		Close();
+		return -1;
 	}
 
 	int32_t VPPCamera::OpenVPS(const int32_t pipe_id, int32_t chn_num, int32_t proc_mode,
@@ -616,41 +727,67 @@ namespace spdev
 	int32_t VPPCamera::Close(void)
 	{
 		int32_t ret = 0;
+		vp_vflow_contex_t *vp_vflow_contex = &m_vp_vflow_context;
 
-		if(useV4l2)
-		{
-			ret = vp_v4l2_deinit();
-			if (ret != 0){
-				SC_LOGE("vp_v4l2_deinit failed error(%d)", ret);
-				return -1;
+		if (m_opened) {
+			if(useV4l2)
+			{
+				ret = vp_v4l2_deinit();
+				if (ret != 0){
+					SC_LOGE("vp_v4l2_deinit failed error(%d)", ret);
+				}
 			}
-		}
-		else
-		{
-			vp_vflow_contex_t *vp_vflow_contex = &m_vp_vflow_context;
-			ret = vp_vflow_stop(vp_vflow_contex);
-			if (m_only_vse == false) {
-				ret |= vp_vin_stop(vp_vflow_contex);
-				ret |= vp_isp_stop(vp_vflow_contex);
+			else
+			{
+				if (vp_vflow_contex->vflow_fd) {
+					ret |= vp_vflow_stop(vp_vflow_contex);
+					if (m_only_vse == false) {
+						if (vp_vflow_contex->vin_node_handle)
+							ret |= vp_vin_stop(vp_vflow_contex);
+						if (vp_vflow_contex->isp_node_handle)
+							ret |= vp_isp_stop(vp_vflow_contex);
+					}
+					if (vp_vflow_contex->vse_node_handle)
+						ret |= vp_vse_stop(vp_vflow_contex);
+				}
+				if (ret != 0)
+					SC_LOGE("pipeline stop failed error(%d)", ret);
+
+				if (vp_vflow_contex->vflow_fd) {
+					ret |= vp_vflow_deinit(vp_vflow_contex);
+					vp_vflow_contex->vflow_fd = 0;
+				}
+				if (vp_vflow_contex->vse_node_handle) {
+					ret |= vp_vse_deinit(vp_vflow_contex);
+					vp_vflow_contex->vse_node_handle = 0;
+				}
+				if (m_only_vse == false) {
+					if (vp_vflow_contex->isp_node_handle) {
+						ret |= vp_isp_deinit(vp_vflow_contex);
+						vp_vflow_contex->isp_node_handle = 0;
+					}
+					if (vp_vflow_contex->vin_node_handle) {
+						ret |= vp_vin_deinit(vp_vflow_contex);
+						vp_vflow_contex->vin_node_handle = 0;
+					}
+				}
+				if (ret != 0)
+					SC_LOGE("pipeline deinit failed error(%d)", ret);
 			}
-			ret |= vp_vse_stop(vp_vflow_contex);
-			if (ret != 0){
-				SC_LOGE("pipeline stop failed error(%d)", ret);
-				return -1;
-			}
-			ret = vp_vflow_deinit(vp_vflow_contex);
-			ret |= vp_vse_deinit(vp_vflow_contex);
-			if (m_only_vse == false) {
-				ret |= vp_isp_deinit(vp_vflow_contex);
-				ret |= vp_vin_deinit(vp_vflow_contex);
-			}
-			if (ret != 0){
-				SC_LOGE("pipeline deinit failed error(%d)", ret);
-				return -1;
-			}
+			m_opened = false;
 		}
 
-		return 0;
+		/* Multi-open: always free this instance's config clone and host bitmap */
+		if (m_sensor_config_cloned) {
+			vp_sensor_config_free(vp_vflow_contex->sensor_config);
+			vp_vflow_contex->sensor_config = NULL;
+			m_sensor_config_cloned = 0;
+		}
+		if (m_opened_host >= 0) {
+			vp_camera_host_release(m_opened_host);
+			m_opened_host = -1;
+		}
+		return ret == 0 ? 0 : -1;
 	}
 
 	int32_t VPPCamera::GetImageFrame(ImageFrame *frame, int32_t chn, const int32_t timeout)
@@ -844,6 +981,38 @@ namespace spdev
 	void VPPCamera::PutChnIdForUnBind(int32_t chn_id)
 	{
 		return;
+	}
+
+	int32_t VPPCamera::GetCameraInfo(char *sensor_name, uint32_t sensor_name_len,
+		int32_t *width, int32_t *height, int32_t *fps, int32_t *mipi_host,
+		int32_t *backend, int32_t *des_idx, int32_t *des_link)
+	{
+		vp_vflow_contex_t *vp_vflow_contex = &m_vp_vflow_context;
+
+		if (sensor_name != NULL && sensor_name_len > 0) {
+			if (vp_vflow_contex->sensor_config != NULL)
+				snprintf(sensor_name, sensor_name_len, "%s",
+					vp_vflow_contex->sensor_config->sensor_name);
+			else
+				sensor_name[0] = '\0';
+		}
+		if (width != NULL)
+			*width = m_width;
+		if (height != NULL)
+			*height = m_height;
+		if (fps != NULL)
+			*fps = (vp_vflow_contex->sensor_config != NULL &&
+				vp_vflow_contex->sensor_config->camera_config != NULL) ?
+				(int32_t)vp_vflow_contex->sensor_config->camera_config->fps : 0;
+		if (mipi_host != NULL)
+			*mipi_host = m_opened_host;
+		if (backend != NULL)
+			*backend = useV4l2 ? 1 : 0;
+		if (des_idx != NULL)
+			*des_idx = 0;
+		if (des_link != NULL)
+			*des_link = 0;
+		return 0;
 	}
 
 } // namespace spdev

@@ -14,6 +14,7 @@
 
 #ifndef SP_VIO_H_
 #define SP_VIO_H_
+#include <stdint.h>
 
 #define SP_VPS_SCALE 1
 #define SP_VPS_SCALE_CROP 2
@@ -60,6 +61,49 @@ extern "C"
     int32_t sp_vio_set_frame(void *obj, void *frame_buffer, int32_t size);
     int32_t sp_vio_get_raw(void *obj, char *frame_buffer, int32_t width, int32_t height, const int32_t timeout);
     int32_t sp_vio_get_yuv(void *obj, char *frame_buffer, int32_t width, int32_t height, const int32_t timeout);
+
+    /* ============================================================
+     * Multi-camera facade (appended at the tail, legacy API untouched)
+     * ============================================================ */
+
+    /* Per-camera descriptor; fields are tail-appended only, 0/NULL = default behavior.
+     * gdc_bin/v4l2_dev/des_idx/des_link/sensor_name are reserved on X5 and ignored. */
+    typedef struct
+    {
+        uint32_t    struct_size;   /* Required = sizeof(sp_cam_desc_t) */
+        int32_t     video_index;   /* -1 auto-picks a free camera; >=0 = board camera index or mipi_host id */
+        int32_t     chn_num;       /* VSE output channel count, 0 = default */
+        int32_t    *width;         /* NULL/0 = sensor default resolution */
+        int32_t    *height;
+        const char *gdc_bin;       /* Reserved on X5 */
+        const char *v4l2_dev;      /* Reserved on X5 */
+        int32_t     des_idx;       /* Reserved on X5 */
+        int32_t     des_link;      /* Reserved on X5 */
+        const char *sensor_name;   /* Reserved on X5 (sensor is auto-detected) */
+    } sp_cam_desc_t;
+    #define SP_CAM_DESC_INIT { .struct_size = sizeof(sp_cam_desc_t) }
+
+    /* Camera info (out-param), backfilled by the runtime probe */
+    typedef struct
+    {
+        uint32_t struct_size;      /* Required = sizeof(sp_cam_info_t) */
+        int32_t  video_index;      /* Actual mipi host held */
+        int32_t  width, height, fps;
+        int32_t  backend;          /* 0 = HBN, 1 = V4L2 */
+        int32_t  des_idx, des_link;/* Always 0 on X5 */
+        char     sensor_name[32];  /* Actual sensor name in use */
+    } sp_cam_info_t;
+    #define SP_CAM_INFO_INIT { .struct_size = sizeof(sp_cam_info_t) }
+
+    /* Open N cameras; descs=NULL fully auto-detects.
+       Returns >=0 successfully initialized count; <0 failure (rollback in reverse, objs set NULL) */
+    int32_t sp_open_cameras(void **objs, int32_t cam_num, sp_cam_desc_t *descs);
+
+    /* Close and release in bulk; idempotent */
+    int32_t sp_close_cameras(void **objs, int32_t cam_num);
+
+    /* Query actual camera info (also valid for objects from sp_open_camera/v2) */
+    int32_t sp_camera_get_info(void *obj, sp_cam_info_t *info);
 
 #ifdef __cplusplus
 }

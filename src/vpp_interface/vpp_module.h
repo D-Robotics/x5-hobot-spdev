@@ -38,7 +38,8 @@ namespace spdev
 		VPP_CAMERA,
 		VPP_ENCODE,
 		VPP_DECODE,
-		VPP_DISPLAY
+		VPP_DISPLAY,
+		VPP_CAMERA_BATCH    /* camera opened through the multi-camera facade (appended, keeps old values) */
 	} VPP_Object_e;
 
 	class VPPModule

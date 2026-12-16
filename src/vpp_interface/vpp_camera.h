@@ -252,9 +252,19 @@ class VPPCamera :public VPPModule
 		int src_width, int src_height, int *dst_width, int *dst_height,
 		int *crop_x, int *crop_y, int *crop_width, int *crop_height, int *rotate);
 
+	/**
+	 * @brief Read back this camera instance's info (used internally by sp_camera_get_info)
+	 */
+	int32_t GetCameraInfo(char *sensor_name, uint32_t sensor_name_len,
+		int32_t *width, int32_t *height, int32_t *fps, int32_t *mipi_host,
+		int32_t *backend, int32_t *des_idx = NULL, int32_t *des_link = NULL);
+
 	private:
 		int32_t m_last_frame_id = 0;
 		vp_vflow_contex_t m_vp_vflow_context;
+		int32_t m_sensor_config_cloned = 0; /* 1 = the context's sensor_config is this instance's deep copy */
+		int32_t m_opened_host = -1;         /* mipi host held by this instance, bitmap freed on Close */
+		bool m_opened = false;              /* true while a pipeline is set up, makes Close idempotent */
 		int32_t m_only_vse = false;
 		hbn_vnode_image_t m_vse_input_image;
 };

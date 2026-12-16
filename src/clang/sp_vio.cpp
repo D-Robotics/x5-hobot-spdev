@@ -238,3 +238,121 @@ int32_t sp_vio_set_frame(void *obj, void *frame_buffer, int32_t size)
     }
     return -1;
 }
+
+/* ============================================================
+ * Multi-camera facade
+ * ============================================================ */
+static int32_t sp_cam_open_one(VPPCamera *cam, const sp_cam_desc_t *d)
+{
+    int32_t video_index = -1;
+    int32_t chn_num = 1;
+    int32_t wbuf[VSE_MAX_CHN_NUM] = {0};
+    int32_t hbuf[VSE_MAX_CHN_NUM] = {0};
+    vp_sensors_parameters params;
+
+    memset(&params, 0, sizeof(params));
+    params.raw_width = -1;
+    params.raw_height = -1;
+    /* match the legacy open_cam default: 30fps, sensor-native resolution */
+    params.fps = 30;
+
+    if (d != NULL) {
+        video_index = d->video_index;
+        if (d->chn_num > 0)
+            chn_num = d->chn_num;
+        if (chn_num > VSE_MAX_CHN_NUM) {
+            printf("sp_open_cameras: chn_num %d invalid\n", chn_num);
+            return -1;
+        }
+        if (d->width != NULL && d->height != NULL) {
+            memcpy(wbuf, d->width, sizeof(int32_t) * chn_num);
+            memcpy(hbuf, d->height, sizeof(int32_t) * chn_num);
+        }
+    }
+    if (chn_num <= 0 || chn_num > VSE_MAX_CHN_NUM) {
+        printf("sp_open_cameras: chn_num %d invalid\n", chn_num);
+        return -1;
+    }
+    if (chn_num < (VSE_MAX_CHN_NUM - 1)) {
+        /* keep a default full-resolution channel, same as the legacy open_cam path */
+        wbuf[chn_num] = 0;
+        hbuf[chn_num] = 0;
+        chn_num++;
+    }
+    return cam->OpenCamera(0, video_index, chn_num, wbuf, hbuf, &params,
+        NULL, NULL, NULL, NULL);
+}
+
+int32_t sp_open_cameras(void **objs, int32_t cam_num, sp_cam_desc_t *descs)
+{
+    int32_t i;
+
+    if (objs == NULL || cam_num <= 0)
+        return -1;
+    for (i = 0; i < cam_num; i++)
+        objs[i] = NULL;
+
+    for (i = 0; i < cam_num; i++) {
+        VPPCamera *cam;
+        objs[i] = sp_init_vio_module();
+        if (objs[i] == NULL)
+            goto rollback;
+        cam = static_cast<VPPCamera *>(objs[i]);
+        if (sp_cam_open_one(cam, descs != NULL ? &descs[i] : NULL) != 0)
+            goto rollback;
+    }
+    return cam_num;
+
+rollback:
+    /* Rollback close in reverse (partially opened objects also go through Close; the bitmap is freed in Close) */
+    for (i = cam_num - 1; i >= 0; i--) {
+        if (objs[i] == NULL)
+            continue;
+        sp_vio_close(objs[i]);
+        sp_release_vio_module(objs[i]);
+        objs[i] = NULL;
+    }
+    return -1;
+}
+
+int32_t sp_close_cameras(void **objs, int32_t cam_num)
+{
+    int32_t i;
+
+    if (objs == NULL || cam_num <= 0)
+        return -1;
+    for (i = cam_num - 1; i >= 0; i--) {
+        if (objs[i] == NULL)
+            continue;
+        sp_vio_close(objs[i]);
+        sp_release_vio_module(objs[i]);
+        objs[i] = NULL;
+    }
+    return 0;
+}
+
+int32_t sp_camera_get_info(void *obj, sp_cam_info_t *info)
+{
+    VPPCamera *cam;
+    int32_t w = 0, h = 0, fp = 0, host = -1, back = 0, des_idx = 0, des_link = 0;
+    char sn[32] = {0};
+
+    if (obj == NULL || info == NULL)
+        return -1;
+    if (info->struct_size != sizeof(sp_cam_info_t))
+        return -1;
+    cam = static_cast<VPPCamera *>(obj);
+    cam->GetCameraInfo(sn, sizeof(sn), &w, &h, &fp, &host, &back, &des_idx, &des_link);
+
+    memset(info, 0, sizeof(sp_cam_info_t));
+    info->struct_size = sizeof(sp_cam_info_t);
+    info->video_index = host;
+    info->width = w;
+    info->height = h;
+    info->fps = fp;
+    info->backend = back;
+    info->des_idx = des_idx;
+    info->des_link = des_link;
+    strncpy(info->sensor_name, sn, sizeof(info->sensor_name) - 1);
+    return 0;
+}
